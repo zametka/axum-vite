@@ -9,6 +9,10 @@ Production asset resolution now follows Vite's
 [backend integration guide](https://vite.dev/guide/backend-integration) for
 chunks an entry imports.
 
+### Changed
+
+- The repository moved to [github.com/zametka/axum-vite](https://github.com/zametka/axum-vite); `Cargo.toml`'s `repository` and the README's badges point there.
+
 ### Added
 
 - `PageAssets` and `ViteConfig::page_assets()` / `ViteConfig::page_assets_for(&[(manifest_key, dev_script), …])`:

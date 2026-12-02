@@ -1,6 +1,6 @@
 # axum-vite
 
-[![crates.io](https://img.shields.io/crates/v/axum-vite.svg?color=blue)](https://crates.io/crates/axum-vite) [![docs.rs](https://img.shields.io/docsrs/axum-vite?color=blue)](https://docs.rs/axum-vite) ![tests](https://github.com/gko/axum-vite/actions/workflows/test.yml/badge.svg) ![clippy](https://github.com/gko/axum-vite/actions/workflows/clippy.yml/badge.svg)
+[![crates.io](https://img.shields.io/crates/v/axum-vite.svg?color=blue)](https://crates.io/crates/axum-vite) [![docs.rs](https://img.shields.io/docsrs/axum-vite?color=blue)](https://docs.rs/axum-vite) ![tests](https://github.com/zametka/axum-vite/actions/workflows/test.yml/badge.svg) ![clippy](https://github.com/zametka/axum-vite/actions/workflows/clippy.yml/badge.svg)
 
 **Seamless Vite + Axum integration** — Get full Hot Module Replacement (HMR) during development and embed your entire frontend into a **single Rust binary** for production.
 
