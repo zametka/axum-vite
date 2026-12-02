@@ -279,7 +279,7 @@ impl ViteConfig {
     /// // Secondary entry: supply manifest key + dev source path explicitly
     /// let editor = config.entry_assets_for(
     ///     "templates/components/editor.html",  // manifest key (prod)
-    ///     "src/features/PostEditor/editor.tsx", // dev script path
+    ///     "src/editor/editor.tsx", // dev script path
     /// );
     /// ```
     ///
@@ -1850,9 +1850,9 @@ mod tests {
         };
         let entry = config.entry_assets_for(
             "templates/components/editor.html", // manifest key (ignored in dev)
-            "src/features/PostEditor/editor.tsx",
+            "src/editor/editor.tsx",
         );
-        assert_eq!(entry.script, "/static/src/features/PostEditor/editor.tsx");
+        assert_eq!(entry.script, "/static/src/editor/editor.tsx");
         assert!(entry.stylesheets.is_empty());
     }
 
