@@ -215,9 +215,12 @@ impl ViteConfig {
 /// and `stylesheets` is empty — Vite injects CSS via the JS module at runtime.
 ///
 /// In **production**, both are read from `dist/.vite/manifest.json` and carry
-/// the content hash (e.g. `assets/main-A1b2C3.js`).
+/// the content hash (e.g. `assets/main-A1b2C3.js`). `stylesheets` holds the CSS
+/// of every chunk the entry statically imports, then the entry's own CSS.
 ///
-/// Obtain an instance via [`ViteConfig::entry_assets`].
+/// Obtain an instance via [`ViteConfig::entry_assets`]. For the
+/// `modulepreload` links of the imported chunks, or for several entries on one
+/// page, use [`PageAssets`] ([`ViteConfig::page_assets`]) instead.
 ///
 /// # Example
 ///
@@ -313,38 +316,29 @@ impl ViteConfig {
 }
 
 impl EntryAssets {
-    #[cfg(not(debug_assertions))]
+    #[cfg_attr(debug_assertions, allow(dead_code))]
     fn from_manifest(json: &str, base: &str, key: &str) -> Self {
-        let Ok(manifest) = serde_json::from_str::<serde_json::Value>(json) else {
-            warn!("[axum-vite] entry_assets: failed to parse manifest.json as JSON");
+        let Some(manifest) = parse_manifest(json) else {
             return Self::default();
         };
-        let Some(entries) = manifest.as_object() else {
-            return Self::default();
-        };
-        let Some(entry) = entries.get(key) else {
-            warn!(
-                "[axum-vite] entry_assets: key {:?} not found in manifest.json. \
-                 Available keys: {}",
-                key,
-                entries.keys().cloned().collect::<Vec<_>>().join(", ")
-            );
+        let Some(entry) = manifest.get(key) else {
+            warn_missing_key(&manifest, key);
             return Self::default();
         };
 
+        // `script` keeps its 0.3 meaning: the entry chunk's `file`, whatever it is.
         let script = entry
             .get("file")
-            .and_then(|f: &serde_json::Value| f.as_str())
-            .map(|f| format!("{base}/{f}"))
+            .and_then(serde_json::Value::as_str)
+            .map(|f| asset_url(base, f))
             .unwrap_or_default();
 
-        let stylesheets = entry
-            .get("css")
-            .and_then(|c: &serde_json::Value| c.as_array())
+        // Stylesheets now include the CSS of every statically imported chunk,
+        // which Vite does not repeat in the entry's own `css` list.
+        let stylesheets = resolve_entries(&manifest, base, &[key])
+            .stylesheets
             .into_iter()
-            .flatten()
-            .filter_map(|s: &serde_json::Value| s.as_str())
-            .map(|s| format!("{base}/{s}"))
+            .filter(|href| *href != script)
             .collect();
 
         Self {
@@ -352,6 +346,296 @@ impl EntryAssets {
             stylesheets,
         }
     }
+}
+
+/// Every tag one page needs for one or more Vite entry points, deduplicated
+/// across the entries.
+///
+/// In **production** it follows Vite's
+/// [backend integration guide](https://vite.dev/guide/backend-integration):
+/// for each entry, its statically imported chunks are walked recursively
+/// (`imports`, never `dynamicImports`, which load lazily), and the page gets
+///
+/// - `stylesheets`: the CSS of every imported chunk, then the entry's own CSS
+///   (the order Vite uses in its own HTML output, so an entry can override
+///   what it imports);
+/// - `scripts`: each entry's `file` (a CSS-only entry goes to `stylesheets`);
+/// - `preloads`: the `file` of every imported JS chunk, for
+///   `<link rel="modulepreload">`, never one that is already a script.
+///
+/// In **dev** mode `scripts` holds the dev scripts served by Vite and the other
+/// lists are empty: Vite injects CSS from the modules at runtime. Add
+/// [`ViteConfig::hmr_scripts`] to the page as before.
+///
+/// Every URL starts with [`ViteConfig::prefix`], like [`EntryAssets`].
+///
+/// Obtain one with [`ViteConfig::page_assets`] or [`ViteConfig::page_assets_for`],
+/// then either loop over the fields in a template or print [`PageAssets::tags`].
+#[non_exhaustive]
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct PageAssets {
+    /// Values for `<link rel="stylesheet" href="…">` tags.
+    pub stylesheets: Vec<String>,
+    /// Values for `<script type="module" src="…">` tags.
+    pub scripts: Vec<String>,
+    /// Values for `<link rel="modulepreload" href="…">` tags.
+    pub preloads: Vec<String>,
+}
+
+impl PageAssets {
+    /// Renders the tags, one per line: stylesheets, then scripts, then module
+    /// preloads (the order of Vite's backend integration guide). Attribute
+    /// values are HTML-escaped.
+    pub fn tags(&self) -> String {
+        let stylesheets = self
+            .stylesheets
+            .iter()
+            .map(|href| format!(r#"<link rel="stylesheet" href="{}">"#, escape_attr(href)));
+        let scripts = self.scripts.iter().map(|src| {
+            format!(
+                r#"<script type="module" src="{}"></script>"#,
+                escape_attr(src)
+            )
+        });
+        let preloads = self
+            .preloads
+            .iter()
+            .map(|href| format!(r#"<link rel="modulepreload" href="{}">"#, escape_attr(href)));
+        stylesheets
+            .chain(scripts)
+            .chain(preloads)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+impl std::fmt::Display for PageAssets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.tags())
+    }
+}
+
+impl ViteConfig {
+    /// [`PageAssets`] for the configured entry ([`ViteConfig::manifest_key`] in
+    /// production, [`ViteConfig::dev_script`] in dev).
+    pub fn page_assets(&self) -> PageAssets {
+        self.page_assets_for(&[(&self.manifest_key, &self.dev_script)])
+    }
+
+    /// [`PageAssets`] for several entries on one page, each given as
+    /// `(manifest key, dev script)` like [`entry_assets_for`](Self::entry_assets_for).
+    /// Chunks, stylesheets and scripts shared by the entries appear once.
+    ///
+    /// ```rust,no_run
+    /// # use axum_vite::ViteConfig;
+    /// # let config = ViteConfig::from_env(None);
+    /// let page = config.page_assets_for(&[
+    ///     ("index.html", "src/main.tsx"),
+    ///     ("src/widget.tsx", "src/widget.tsx"),
+    /// ]);
+    /// let head = format!("{}\n{}", config.hmr_scripts(), page.tags());
+    /// ```
+    ///
+    /// In production an entry whose key is not in the manifest is skipped with
+    /// a warning. Without an embedded manifest the dev paths are returned, as
+    /// [`entry_assets_for`](Self::entry_assets_for) does.
+    pub fn page_assets_for(&self, entries: &[(&str, &str)]) -> PageAssets {
+        let base = self.prefix.trim_end_matches('/');
+
+        #[cfg(not(debug_assertions))]
+        if let Some(json) = self
+            .manifest_bytes()
+            .and_then(|b| std::str::from_utf8(b).ok())
+        {
+            let Some(manifest) = parse_manifest(json) else {
+                return PageAssets::default();
+            };
+            let keys: Vec<&str> = entries.iter().map(|(key, _)| *key).collect();
+            for key in &keys {
+                if !manifest.contains_key(*key) {
+                    warn_missing_key(&manifest, key);
+                }
+            }
+            return resolve_entries(&manifest, base, &keys);
+        }
+        #[cfg(not(debug_assertions))]
+        if self.dir.is_some() {
+            warn!(
+                "[axum-vite] page_assets: dist/.vite/manifest.json not found in embedded dir. \
+                 Add `build: {{ manifest: true }}` to vite.config and rebuild the frontend. \
+                 Falling back to dev-mode paths — assets will 404 in production."
+            );
+        }
+
+        let mut page = PageAssets::default();
+        for (_, dev_script) in entries {
+            push_unique(&mut page.scripts, asset_url(base, dev_script));
+        }
+        page
+    }
+
+    /// A version of the embedded Vite manifest: a stable 64-bit FNV-1a hash of
+    /// its bytes, as 16 lowercase hex digits. It changes whenever the frontend
+    /// build changes, so it can be sent as an asset-version header or added to
+    /// a cache key. `None` in dev mode or when no manifest is embedded.
+    pub fn manifest_hash(&self) -> Option<String> {
+        #[cfg(not(debug_assertions))]
+        {
+            self.manifest_bytes().map(manifest_version)
+        }
+        #[cfg(debug_assertions)]
+        {
+            None
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn manifest_bytes(&self) -> Option<&'static [u8]> {
+        self.dir?
+            .get_file(".vite/manifest.json")
+            .map(|file| file.contents())
+    }
+}
+
+type ManifestMap = serde_json::Map<String, serde_json::Value>;
+
+/// The prefix joined to a path from the manifest; `base` has no trailing slash.
+fn asset_url(base: &str, file: &str) -> String {
+    format!("{base}/{}", file.trim_start_matches('/'))
+}
+
+fn push_unique(list: &mut Vec<String>, value: String) {
+    if !list.contains(&value) {
+        list.push(value);
+    }
+}
+
+#[cfg_attr(debug_assertions, allow(dead_code))]
+fn parse_manifest(json: &str) -> Option<ManifestMap> {
+    match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(serde_json::Value::Object(map)) => Some(map),
+        Ok(_) => {
+            warn!("[axum-vite] manifest.json is not a JSON object");
+            None
+        }
+        Err(_) => {
+            warn!("[axum-vite] failed to parse manifest.json as JSON");
+            None
+        }
+    }
+}
+
+#[cfg_attr(debug_assertions, allow(dead_code))]
+fn warn_missing_key(manifest: &ManifestMap, key: &str) {
+    warn!(
+        "[axum-vite] key {:?} not found in manifest.json. Available keys: {}",
+        key,
+        manifest.keys().cloned().collect::<Vec<_>>().join(", ")
+    );
+}
+
+fn str_list<'a>(chunk: &'a serde_json::Value, field: &str) -> impl Iterator<Item = &'a str> {
+    chunk
+        .get(field)
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+}
+
+/// Appends the chunks `key` statically imports, recursively, depth first with
+/// each import after its own imports (Vite's order). `seen` makes it cycle-safe
+/// and lets several entries share one walk.
+fn collect_imports<'a>(
+    manifest: &'a ManifestMap,
+    key: &str,
+    seen: &mut std::collections::HashSet<&'a str>,
+    out: &mut Vec<&'a serde_json::Value>,
+) {
+    let Some(chunk) = manifest.get(key) else {
+        return;
+    };
+    for import in str_list(chunk, "imports") {
+        if !seen.insert(import) {
+            continue;
+        }
+        match manifest.get(import) {
+            Some(importee) => {
+                collect_imports(manifest, import, seen, out);
+                out.push(importee);
+            }
+            None => warn!("[axum-vite] manifest.json: import {import:?} of {key:?} not found"),
+        }
+    }
+}
+
+/// The tags for `keys` on one page; unknown keys are skipped.
+fn resolve_entries(manifest: &ManifestMap, base: &str, keys: &[&str]) -> PageAssets {
+    let mut page = PageAssets::default();
+    let mut seen = std::collections::HashSet::new();
+    for key in keys {
+        let Some(entry) = manifest.get(*key) else {
+            continue;
+        };
+        let mut imported = Vec::new();
+        collect_imports(manifest, key, &mut seen, &mut imported);
+        for chunk in &imported {
+            for css in str_list(chunk, "css") {
+                push_unique(&mut page.stylesheets, asset_url(base, css));
+            }
+            if let Some(file) = chunk.get("file").and_then(serde_json::Value::as_str)
+                && !file.ends_with(".css")
+            {
+                push_unique(&mut page.preloads, asset_url(base, file));
+            }
+        }
+        for css in str_list(entry, "css") {
+            push_unique(&mut page.stylesheets, asset_url(base, css));
+        }
+        if let Some(file) = entry.get("file").and_then(serde_json::Value::as_str) {
+            if file.ends_with(".css") {
+                push_unique(&mut page.stylesheets, asset_url(base, file));
+            } else {
+                push_unique(&mut page.scripts, asset_url(base, file));
+            }
+        }
+    }
+    page.preloads.retain(|href| !page.scripts.contains(href));
+    page
+}
+
+/// Test helper and the one place the parsing and the walk meet.
+#[cfg_attr(not(test), allow(dead_code))]
+fn resolve_manifest(json: &str, base: &str, keys: &[&str]) -> PageAssets {
+    parse_manifest(json)
+        .map(|manifest| resolve_entries(&manifest, base, keys))
+        .unwrap_or_default()
+}
+
+/// 64-bit FNV-1a of `bytes` as 16 hex digits: stable across Rust releases and
+/// processes, unlike `DefaultHasher`.
+#[cfg_attr(debug_assertions, allow(dead_code))]
+fn manifest_version(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn escape_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// A handle to a running Vite dev server child process.
@@ -1605,8 +1889,8 @@ mod tests {
         );
     }
 
-    // from_manifest is only compiled in release — test it directly via a helper
-    // that mirrors the same logic so we can exercise it in debug test runs too.
+    // from_manifest is compiled in every profile so these tests exercise the
+    // real parser in debug test runs too.
     #[test]
     fn entry_assets_from_manifest_secondary_entry_no_css() {
         // Real-world pattern: an HTML entry that only produces a JS chunk (no CSS).
@@ -1702,37 +1986,346 @@ mod tests {
         );
     }
 
-    /// Mirror of `EntryAssets::from_manifest` that is always compiled (not
-    /// gated on `#[cfg(not(debug_assertions))]`) so the manifest-parsing logic
-    /// can be unit-tested in both debug and release runs.
-    fn parse_manifest_for_test(json: &str, base: &str, key: &str) -> EntryAssets {
-        let base = base.trim_end_matches('/');
-        let Ok(manifest) = serde_json::from_str::<serde_json::Value>(json) else {
-            return EntryAssets::default();
-        };
-        let Some(entries) = manifest.as_object() else {
-            return EntryAssets::default();
-        };
-        let Some(entry) = entries.get(key) else {
-            return EntryAssets::default();
-        };
-        let script = entry
-            .get("file")
-            .and_then(|f: &serde_json::Value| f.as_str())
-            .map(|f| format!("{base}/{f}"))
-            .unwrap_or_default();
-        let stylesheets = entry
-            .get("css")
-            .and_then(|c: &serde_json::Value| c.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|s: &serde_json::Value| s.as_str())
-            .map(|s| format!("{base}/{s}"))
-            .collect();
-        EntryAssets {
-            script,
-            stylesheets,
+    // -----------------------------------------------------------------------
+    // Import graph: shared chunks, nested imports, cycles, dynamic imports,
+    // several entries on one page. Fixtures follow the shape Vite writes to
+    // `.vite/manifest.json` (source-path keys, `_`-prefixed shared chunks).
+    // -----------------------------------------------------------------------
+
+    /// Two entries that share a chunk with its own CSS; `bar` also has a
+    /// dynamic import that carries CSS of its own.
+    const SHARED_MANIFEST: &str = r#"{
+        "_shared-B7PI925R.js": {
+            "file": "assets/shared-B7PI925R.js",
+            "name": "shared",
+            "css": ["assets/shared-ChJ_j-JJ.css"]
+        },
+        "_shared-ChJ_j-JJ.css": {
+            "file": "assets/shared-ChJ_j-JJ.css",
+            "src": "_shared-ChJ_j-JJ.css"
+        },
+        "baz.js": {
+            "file": "assets/baz-B2H3sXNv.js",
+            "name": "baz",
+            "src": "baz.js",
+            "isDynamicEntry": true,
+            "css": ["assets/baz-Dq3kLm1x.css"]
+        },
+        "views/bar.js": {
+            "file": "assets/bar-gkvgaI9m.js",
+            "name": "bar",
+            "src": "views/bar.js",
+            "isEntry": true,
+            "imports": ["_shared-B7PI925R.js"],
+            "dynamicImports": ["baz.js"]
+        },
+        "views/foo.js": {
+            "file": "assets/foo-BRBmoGS9.js",
+            "name": "foo",
+            "src": "views/foo.js",
+            "isEntry": true,
+            "imports": ["_shared-B7PI925R.js"],
+            "css": ["assets/foo-5UjPuW-k.css"]
         }
+    }"#;
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn manifest_entry_links_imported_chunk_css_and_preloads_it() {
+        let page = resolve_manifest(SHARED_MANIFEST, "/static", &["views/foo.js"]);
+        assert_eq!(
+            page.stylesheets,
+            strings(&[
+                "/static/assets/shared-ChJ_j-JJ.css",
+                "/static/assets/foo-5UjPuW-k.css"
+            ]),
+            "imported chunk CSS first (as Vite's own HTML output orders it), then the entry's"
+        );
+        assert_eq!(
+            page.preloads,
+            strings(&["/static/assets/shared-B7PI925R.js"])
+        );
+        assert_eq!(page.scripts, strings(&["/static/assets/foo-BRBmoGS9.js"]));
+    }
+
+    #[test]
+    fn entry_assets_stylesheets_include_imported_chunk_css() {
+        let entry = parse_manifest_for_test(SHARED_MANIFEST, "/static", "views/foo.js");
+        assert_eq!(entry.script, "/static/assets/foo-BRBmoGS9.js");
+        assert_eq!(
+            entry.stylesheets,
+            strings(&[
+                "/static/assets/shared-ChJ_j-JJ.css",
+                "/static/assets/foo-5UjPuW-k.css"
+            ])
+        );
+    }
+
+    #[test]
+    fn manifest_dynamic_imports_are_neither_preloaded_nor_linked() {
+        let page = resolve_manifest(SHARED_MANIFEST, "/static", &["views/bar.js"]);
+        assert_eq!(
+            page.preloads,
+            strings(&["/static/assets/shared-B7PI925R.js"])
+        );
+        assert_eq!(
+            page.stylesheets,
+            strings(&["/static/assets/shared-ChJ_j-JJ.css"])
+        );
+        let all = format!("{page:?}");
+        assert!(!all.contains("baz"), "dynamic import leaked: {all}");
+    }
+
+    #[test]
+    fn manifest_two_entries_share_a_chunk_once() {
+        let page = resolve_manifest(
+            SHARED_MANIFEST,
+            "/static",
+            &["views/foo.js", "views/bar.js"],
+        );
+        assert_eq!(
+            page.scripts,
+            strings(&[
+                "/static/assets/foo-BRBmoGS9.js",
+                "/static/assets/bar-gkvgaI9m.js"
+            ])
+        );
+        assert_eq!(
+            page.preloads,
+            strings(&["/static/assets/shared-B7PI925R.js"])
+        );
+        assert_eq!(
+            page.stylesheets,
+            strings(&[
+                "/static/assets/shared-ChJ_j-JJ.css",
+                "/static/assets/foo-5UjPuW-k.css"
+            ])
+        );
+        // The same entry twice on one page is still one script tag.
+        let twice = resolve_manifest(
+            SHARED_MANIFEST,
+            "/static",
+            &["views/foo.js", "views/foo.js"],
+        );
+        assert_eq!(twice.scripts.len(), 1);
+    }
+
+    #[test]
+    fn manifest_nested_imports_and_a_diamond_are_walked_depth_first_once() {
+        // main -> a -> b -> c, and main -> d -> c (diamond on c).
+        let json = r#"{
+            "_a-1.js": {"file": "assets/a-1.js", "imports": ["_b-2.js"], "css": ["assets/a-1.css"]},
+            "_b-2.js": {"file": "assets/b-2.js", "imports": ["_c-3.js"], "css": ["assets/b-2.css"]},
+            "_c-3.js": {"file": "assets/c-3.js", "css": ["assets/c-3.css"]},
+            "_d-4.js": {"file": "assets/d-4.js", "imports": ["_c-3.js"], "css": ["assets/d-4.css"]},
+            "src/main.ts": {
+                "file": "assets/main-5.js",
+                "src": "src/main.ts",
+                "isEntry": true,
+                "imports": ["_a-1.js", "_d-4.js"],
+                "css": ["assets/main-5.css"]
+            }
+        }"#;
+        let page = resolve_manifest(json, "", &["src/main.ts"]);
+        assert_eq!(
+            page.preloads,
+            strings(&[
+                "/assets/c-3.js",
+                "/assets/b-2.js",
+                "/assets/a-1.js",
+                "/assets/d-4.js"
+            ])
+        );
+        assert_eq!(
+            page.stylesheets,
+            strings(&[
+                "/assets/c-3.css",
+                "/assets/b-2.css",
+                "/assets/a-1.css",
+                "/assets/d-4.css",
+                "/assets/main-5.css"
+            ])
+        );
+        assert_eq!(page.scripts, strings(&["/assets/main-5.js"]));
+    }
+
+    #[test]
+    fn manifest_import_cycle_terminates_and_lists_each_chunk_once() {
+        let json = r#"{
+            "_x.js": {"file": "assets/x.js", "imports": ["_y.js"], "css": ["assets/x.css"]},
+            "_y.js": {"file": "assets/y.js", "imports": ["_x.js"], "css": ["assets/y.css"]},
+            "main.js": {"file": "assets/main.js", "isEntry": true, "imports": ["_x.js"]}
+        }"#;
+        let page = resolve_manifest(json, "/s", &["main.js"]);
+        assert_eq!(
+            page.preloads,
+            strings(&["/s/assets/y.js", "/s/assets/x.js"])
+        );
+        assert_eq!(
+            page.stylesheets,
+            strings(&["/s/assets/y.css", "/s/assets/x.css"])
+        );
+        assert_eq!(page.scripts, strings(&["/s/assets/main.js"]));
+    }
+
+    #[test]
+    fn manifest_never_preloads_a_script_that_is_on_the_page() {
+        // One entry statically imports another entry; with both on the page
+        // the imported entry is a script tag, not also a modulepreload.
+        let json = r#"{
+            "a.js": {"file": "assets/a.js", "isEntry": true, "imports": ["b.js"]},
+            "b.js": {"file": "assets/b.js", "isEntry": true}
+        }"#;
+        let page = resolve_manifest(json, "", &["a.js", "b.js"]);
+        assert_eq!(page.scripts, strings(&["/assets/a.js", "/assets/b.js"]));
+        assert!(page.preloads.is_empty(), "{:?}", page.preloads);
+        // Alone, `a` preloads `b`.
+        let alone = resolve_manifest(json, "", &["a.js"]);
+        assert_eq!(alone.preloads, strings(&["/assets/b.js"]));
+    }
+
+    #[test]
+    fn manifest_unknown_import_and_unknown_entry_are_skipped() {
+        let json = r#"{
+            "main.js": {"file": "assets/main.js", "imports": ["_gone.js"], "css": ["assets/main.css"]}
+        }"#;
+        let page = resolve_manifest(json, "", &["missing.html", "main.js"]);
+        assert_eq!(page.scripts, strings(&["/assets/main.js"]));
+        assert_eq!(page.stylesheets, strings(&["/assets/main.css"]));
+        assert!(page.preloads.is_empty());
+    }
+
+    #[test]
+    fn manifest_css_entry_is_a_stylesheet_not_a_script() {
+        let json = r#"{
+            "src/print.css": {"file": "assets/print-9f8e.css", "src": "src/print.css", "isEntry": true}
+        }"#;
+        let page = resolve_manifest(json, "/static", &["src/print.css"]);
+        assert!(page.scripts.is_empty(), "{:?}", page.scripts);
+        assert_eq!(
+            page.stylesheets,
+            strings(&["/static/assets/print-9f8e.css"])
+        );
+    }
+
+    #[test]
+    fn page_assets_tags_render_in_guide_order_and_escape() {
+        let page = resolve_manifest(SHARED_MANIFEST, "/static", &["views/foo.js"]);
+        assert_eq!(
+            page.tags(),
+            concat!(
+                r#"<link rel="stylesheet" href="/static/assets/shared-ChJ_j-JJ.css">"#,
+                "\n",
+                r#"<link rel="stylesheet" href="/static/assets/foo-5UjPuW-k.css">"#,
+                "\n",
+                r#"<script type="module" src="/static/assets/foo-BRBmoGS9.js"></script>"#,
+                "\n",
+                r#"<link rel="modulepreload" href="/static/assets/shared-B7PI925R.js">"#,
+            )
+        );
+        let mut odd = PageAssets::default();
+        odd.scripts.push(r#"/a"b&c<d.js"#.to_string());
+        assert_eq!(
+            odd.tags(),
+            r#"<script type="module" src="/a&quot;b&amp;c&lt;d.js"></script>"#
+        );
+    }
+
+    #[test]
+    fn manifest_version_is_stable_fnv1a_hex() {
+        // FNV-1a 64 reference values: the version must not depend on the
+        // Rust release or the process, so it is stable across builds.
+        assert_eq!(manifest_version(b""), "cbf29ce484222325");
+        assert_eq!(manifest_version(b"a"), "af63dc4c8601ec8c");
+        let v1 = manifest_version(SHARED_MANIFEST.as_bytes());
+        assert_eq!(v1, manifest_version(SHARED_MANIFEST.as_bytes()));
+        assert_ne!(v1, manifest_version(b"{}"));
+        assert_eq!(v1.len(), 16);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn page_assets_dev_serves_each_dev_script_once() {
+        let config = ViteConfig {
+            prefix: "/static/".to_string(),
+            ..Default::default()
+        };
+        let page = config.page_assets_for(&[
+            ("index.html", "src/main.tsx"),
+            ("src/widget.tsx", "src/widget.tsx"),
+            ("index.html", "src/main.tsx"),
+        ]);
+        assert_eq!(
+            page.scripts,
+            strings(&["/static/src/main.tsx", "/static/src/widget.tsx"])
+        );
+        assert!(page.stylesheets.is_empty());
+        assert!(page.preloads.is_empty());
+        assert_eq!(config.manifest_hash(), None, "no manifest in dev");
+    }
+
+    /// An embedded dist dir holding only `SHARED_MANIFEST`, built the way
+    /// `include_dir!` lays it out.
+    #[cfg(not(debug_assertions))]
+    static SHARED_DIST: Dir<'static> = Dir::new(
+        "",
+        &[include_dir::DirEntry::Dir(Dir::new(
+            ".vite",
+            &[include_dir::DirEntry::File(include_dir::File::new(
+                ".vite/manifest.json",
+                SHARED_MANIFEST.as_bytes(),
+            ))],
+        ))],
+    );
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_page_assets_and_hash_read_the_embedded_manifest() {
+        let config = ViteConfig {
+            prefix: "/static/".to_string(),
+            dir: Some(&SHARED_DIST),
+            ..Default::default()
+        };
+        let page = config.page_assets_for(&[
+            ("views/foo.js", "src/foo.ts"),
+            ("views/bar.js", "src/bar.ts"),
+        ]);
+        assert_eq!(
+            page,
+            resolve_manifest(
+                SHARED_MANIFEST,
+                "/static",
+                &["views/foo.js", "views/bar.js"]
+            )
+        );
+        assert_eq!(
+            page.preloads,
+            strings(&["/static/assets/shared-B7PI925R.js"])
+        );
+        let entry = config.entry_assets_for("views/foo.js", "src/foo.ts");
+        assert_eq!(entry.stylesheets, page.stylesheets);
+        assert_eq!(
+            config.manifest_hash(),
+            Some(manifest_version(SHARED_MANIFEST.as_bytes()))
+        );
+        // No embedded dir: dev paths and no version, as before.
+        let bare = ViteConfig {
+            prefix: "/static/".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            bare.page_assets_for(&[("views/foo.js", "src/foo.ts")])
+                .scripts,
+            strings(&["/static/src/foo.ts"])
+        );
+        assert_eq!(bare.manifest_hash(), None);
+    }
+
+    fn parse_manifest_for_test(json: &str, base: &str, key: &str) -> EntryAssets {
+        EntryAssets::from_manifest(json, base.trim_end_matches('/'), key)
     }
 
     // -----------------------------------------------------------------------
