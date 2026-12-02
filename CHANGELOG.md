@@ -3,7 +3,7 @@
 All notable changes to this crate are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
-## 0.3.5 — unreleased
+## 0.3.5 — 2026-12-02
 
 Production asset resolution now follows Vite's
 [backend integration guide](https://vite.dev/guide/backend-integration) for
