@@ -574,9 +574,13 @@ fn resolve_entries(manifest: &ManifestMap, base: &str, keys: &[&str]) -> PageAss
     let mut page = PageAssets::default();
     let mut seen = std::collections::HashSet::new();
     for key in keys {
-        let Some(entry) = manifest.get(*key) else {
+        let Some((entry_key, entry)) = manifest.get_key_value(*key) else {
             continue;
         };
+        // The entry counts as seen before its imports are walked, as in Vite's
+        // own HTML: a chunk that imports the entry back must not pull the
+        // entry's CSS in ahead of its own.
+        seen.insert(entry_key.as_str());
         let mut imported = Vec::new();
         collect_imports(manifest, key, &mut seen, &mut imported);
         for chunk in &imported {
@@ -2208,6 +2212,88 @@ mod tests {
         assert_eq!(
             page.stylesheets,
             strings(&["/static/assets/print-9f8e.css"])
+        );
+    }
+
+    #[test]
+    fn manifest_cycle_through_the_entry_keeps_imported_css_first() {
+        // Rollup can emit a shared chunk that imports the entry chunk back
+        // (main -> _x -> main). Vite's HTML walks `_x` with `main` already
+        // seen, so `_x`'s CSS comes first and `main` is never its own import.
+        let json = r#"{
+            "_x.js": {"file": "assets/x.js", "imports": ["main.js"], "css": ["assets/x.css"]},
+            "main.js": {"file": "assets/main.js", "isEntry": true, "imports": ["_x.js"], "css": ["assets/main.css"]}
+        }"#;
+        let page = resolve_manifest(json, "", &["main.js"]);
+        assert_eq!(
+            page.stylesheets,
+            strings(&["/assets/x.css", "/assets/main.css"])
+        );
+        assert_eq!(page.scripts, strings(&["/assets/main.js"]));
+        assert_eq!(page.preloads, strings(&["/assets/x.js"]));
+    }
+
+    /// `.vite/manifest.json` exactly as Vite 8.0.12 wrote it for three inputs:
+    /// `index.html` (main.ts imports y.ts and x.ts, and lazy.ts dynamically),
+    /// `src/w1.ts` (imports y.ts) and `src/w2.ts` (imports x.ts and lazy.ts
+    /// statically). y.ts imports x.ts; every module imports its own CSS.
+    const VITE8_MANIFEST: &str = r#"{
+  "_lazy-BK-jAcrG.js": {"file": "assets/lazy-BK-jAcrG.js", "name": "lazy", "imports": ["_x-CPEKSZ9P.js"], "css": ["assets/lazy-CipXHSdR.css"]},
+  "_lazy-CipXHSdR.css": {"file": "assets/lazy-CipXHSdR.css", "src": "_lazy-CipXHSdR.css"},
+  "_x-Bil23KRe.css": {"file": "assets/x-Bil23KRe.css", "src": "_x-Bil23KRe.css"},
+  "_x-CPEKSZ9P.js": {"file": "assets/x-CPEKSZ9P.js", "name": "x", "css": ["assets/x-Bil23KRe.css"]},
+  "_y-BlEABaQ0.js": {"file": "assets/y-BlEABaQ0.js", "name": "y", "imports": ["_x-CPEKSZ9P.js"], "css": ["assets/y-OXoNXd07.css"]},
+  "_y-OXoNXd07.css": {"file": "assets/y-OXoNXd07.css", "src": "_y-OXoNXd07.css"},
+  "index.html": {"file": "assets/main-DyMs9qCS.js", "name": "main", "src": "index.html", "isEntry": true, "imports": ["_x-CPEKSZ9P.js", "_y-BlEABaQ0.js"], "dynamicImports": ["_lazy-BK-jAcrG.js"], "css": ["assets/main-C9U_Dy5k.css"]},
+  "src/w1.ts": {"file": "assets/w1-Dztg9Whh.js", "name": "w1", "src": "src/w1.ts", "isEntry": true, "imports": ["_y-BlEABaQ0.js"], "css": ["assets/w1-DOK2Q3IM.css"]},
+  "src/w2.ts": {"file": "assets/w2-DuYRR9pe.js", "name": "w2", "src": "src/w2.ts", "isEntry": true, "imports": ["_lazy-BK-jAcrG.js", "_x-CPEKSZ9P.js"]}
+}"#;
+
+    #[test]
+    fn manifest_from_a_real_vite_build_matches_vites_own_html() {
+        // Vite's built dist/index.html for this manifest holds exactly: the
+        // script main-DyMs9qCS.js, modulepreloads x then y, stylesheets x, y,
+        // main (in that order; `crossorigin` aside).
+        let page = resolve_manifest(VITE8_MANIFEST, "/static", &["index.html"]);
+        assert_eq!(page.scripts, strings(&["/static/assets/main-DyMs9qCS.js"]));
+        assert_eq!(
+            page.preloads,
+            strings(&[
+                "/static/assets/x-CPEKSZ9P.js",
+                "/static/assets/y-BlEABaQ0.js"
+            ])
+        );
+        assert_eq!(
+            page.stylesheets,
+            strings(&[
+                "/static/assets/x-Bil23KRe.css",
+                "/static/assets/y-OXoNXd07.css",
+                "/static/assets/main-C9U_Dy5k.css"
+            ])
+        );
+        // `lazy` is a dynamic import of index.html but a static one of w2:
+        // linked and preloaded only when w2 is on the page.
+        let both = resolve_manifest(VITE8_MANIFEST, "/static", &["index.html", "src/w2.ts"]);
+        assert_eq!(
+            both.preloads,
+            strings(&[
+                "/static/assets/x-CPEKSZ9P.js",
+                "/static/assets/y-BlEABaQ0.js",
+                "/static/assets/lazy-BK-jAcrG.js"
+            ])
+        );
+        assert_eq!(
+            both.stylesheets.last().map(String::as_str),
+            Some("/static/assets/lazy-CipXHSdR.css")
+        );
+        let w1 = resolve_manifest(VITE8_MANIFEST, "/static", &["src/w1.ts"]);
+        assert_eq!(
+            w1.stylesheets,
+            strings(&[
+                "/static/assets/x-Bil23KRe.css",
+                "/static/assets/y-OXoNXd07.css",
+                "/static/assets/w1-DOK2Q3IM.css"
+            ])
         );
     }
 
