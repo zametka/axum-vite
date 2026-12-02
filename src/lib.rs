@@ -475,9 +475,11 @@ impl ViteConfig {
     }
 
     /// A version of the embedded Vite manifest: a stable 64-bit FNV-1a hash of
-    /// its bytes, as 16 lowercase hex digits. It changes whenever the frontend
-    /// build changes, so it can be sent as an asset-version header or added to
-    /// a cache key. `None` in dev mode or when no manifest is embedded.
+    /// its bytes, as 16 lowercase hex digits. It changes whenever a file the
+    /// manifest names changes (Vite puts a content hash in each name), so it
+    /// can be sent as an asset-version header or added to a cache key. Files
+    /// copied from `public/` are not in the manifest and do not change it.
+    /// `None` in dev mode or when no manifest is embedded.
     pub fn manifest_hash(&self) -> Option<String> {
         #[cfg(not(debug_assertions))]
         {

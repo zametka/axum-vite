@@ -358,8 +358,10 @@ MPA setup with a `/dashboard` page that adds the `widget` entry.
 
 **Asset version**: `config.manifest_hash()` returns a stable hash of the embedded
 manifest (16 hex digits) in release builds and `None` in dev. It changes whenever
-the frontend build does, so you can send it as a header (say `X-Asset-Version`) to
-tell a long-lived client page to reload, or add it to a cache key.
+a JS or CSS file of the build does (their names carry Vite's content hash), so you
+can send it as a header (say `X-Asset-Version`) to tell a long-lived client page to
+reload, or add it to a cache key. Files copied from `public/` are not in the
+manifest and do not change it.
 
 > [!WARNING]
 > **Do not set `server.origin`** in `vite.config`. It causes Vite to rewrite asset paths
