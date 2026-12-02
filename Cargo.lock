@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "axum-vite"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "axum",
  "env_logger",

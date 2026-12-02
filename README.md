@@ -26,8 +26,10 @@ Most Rust + frontend projects suffer from one of two problems:
 - Single-binary deployment with embedded frontend assets
 - Works with both SPAs (`spa_router`) and server-rendered templates (Askama, Sailfish, etc.)
 - Smart production caching (ETags, proper `Cache-Control`, 304 responses)
-- `entry_assets()` helper for easy `<script>` / `<link>` resolution from Vite’s manifest
-- Multi-entry / MPA support via `entry_assets_for()`
+- `page_assets()` resolves every tag a page needs from Vite’s manifest: the entry script,
+  the CSS of the entry and of every chunk it imports, and `modulepreload` links
+- Multi-entry / MPA support via `page_assets_for()` (shared chunks listed once)
+- `manifest_hash()`: a stable version of the frontend build for cache keys or headers
 
 ## Quick Start
 
@@ -147,8 +149,8 @@ You can configure the crate via `ViteConfig` or environment variables:
 | `auto_start` | `VITE_AUTO_START` | `false` | Whether to spawn Vite on startup. |
 | `framework` | `VITE_FRAMEWORK` | `none` | Frontend framework for HMR preamble (`react`, `vue`, `svelte`). |
 | `dev_host` | `VITE_DEV_HOST` | `localhost` | Hostname of the Vite dev server. |
-| `dev_script` | `VITE_DEV_SCRIPT` | `src/main.tsx` | Source path served in dev mode by `entry_assets()`. |
-| `manifest_key` | `VITE_MANIFEST_KEY` | `index.html` | Manifest key looked up in production by `entry_assets()`. |
+| `dev_script` | `VITE_DEV_SCRIPT` | `src/main.tsx` | Source path served in dev mode by `entry_assets()` and `page_assets()`. |
+| `manifest_key` | `VITE_MANIFEST_KEY` | `index.html` | Manifest key looked up in production by `entry_assets()` and `page_assets()`. |
 
 All fields are public, so you can construct `ViteConfig` directly instead of using `from_env` — useful when you want compile-time config or don't want environment variables involved:
 
@@ -303,7 +305,7 @@ Set `VITE_FRAMEWORK=react` (or `vue` / `svelte`) so the correct HMR preamble is 
 
 **Production `<script>` and `<link>` paths**: Vite content-hashes JS/CSS filenames in
 production (`assets/main-A1b2C3.js`). The correct paths come from `dist/.vite/manifest.json`.
-Call `config.entry_assets()` once at startup — it reads the embedded manifest in
+Call `config.page_assets()` once at startup — it reads the embedded manifest in
 release builds and falls back to source paths in dev:
 
 ```rust
@@ -311,31 +313,53 @@ let config = ViteConfig {
     framework: Framework::React,
     ..ViteConfig::from_env(embedded_dir!("$CARGO_MANIFEST_DIR/frontend/dist"))
 };
-// Resolves hashed paths from manifest in release; dev_script in dev.
-let entry = config.entry_assets();
-// entry.script       → the <script src> value
-// entry.stylesheets  → Vec of <link href> values
+// Resolves hashed paths from the manifest in release; dev_script in dev.
+let page = config.page_assets();
+// page.stylesheets → <link rel="stylesheet"> hrefs: the CSS of every chunk the
+//                    entry imports, then the entry's own CSS (empty in dev)
+// page.scripts     → <script type="module"> srcs: the entry
+// page.preloads    → <link rel="modulepreload"> hrefs: every imported JS chunk (empty in dev)
 ```
 
-**Multi-entry apps (MPA)**: if your app has pages that load different JS bundles,
-use `entry_assets_for` to resolve a secondary entry by its manifest key and dev
-source path independently:
+It follows Vite's [backend integration guide](https://vite.dev/guide/backend-integration):
+the entry's static `imports` are walked recursively, each chunk once (cycles are
+fine); `dynamicImports` are never followed, since they load lazily. Loop over the
+three lists in your template, or print them all at once:
+
+```html
+<head>
+  {{ hmr_scripts|safe }}
+  {{ page.tags()|safe }}  <!-- stylesheets, scripts, then modulepreloads -->
+</head>
+```
+
+**Multi-entry apps (MPA)**: if a page loads more than one entry, pass them all to
+`page_assets_for` as `(manifest key, dev script)` pairs. Stylesheets, scripts and
+preloads they share appear once:
 
 ```rust
 // Primary entry — uses ViteConfig::manifest_key + ViteConfig::dev_script
-let entry = config.entry_assets();
+let page = config.page_assets();
 
-// Secondary entry — manifest key and dev source path supplied explicitly.
-// In dev mode the manifest key is ignored; dev_script is served directly by Vite.
+// A page with the primary entry and a secondary one.
+// In dev mode the manifest key is ignored; the dev script is served directly by Vite.
 // In production the manifest key is looked up in dist/.vite/manifest.json.
-let widget_entry = config.entry_assets_for(
-    "src/widget.tsx",  // manifest key (same as dev path when using source-file inputs)
-    "src/widget.tsx",  // dev script path
-);
+let dashboard = config.page_assets_for(&[
+    ("index.html", "src/main.tsx"),
+    ("src/widget.tsx", "src/widget.tsx"), // manifest key = dev path for source-file inputs
+]);
 ```
 
 See the [`template-askama`](examples/template-askama/) example for a working
-MPA setup with a `/dashboard` page that loads only the `widget` chunk.
+MPA setup with a `/dashboard` page that adds the `widget` entry.
+
+`entry_assets()` / `entry_assets_for(key, dev_script)` still return one entry's
+`script` and `stylesheets` (which, since 0.3.5, include the CSS of imported chunks).
+
+**Asset version**: `config.manifest_hash()` returns a stable hash of the embedded
+manifest (16 hex digits) in release builds and `None` in dev. It changes whenever
+the frontend build does, so you can send it as a header (say `X-Asset-Version`) to
+tell a long-lived client page to reload, or add it to a cache key.
 
 > [!WARNING]
 > **Do not set `server.origin`** in `vite.config`. It causes Vite to rewrite asset paths

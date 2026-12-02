@@ -11,7 +11,7 @@ export default defineConfig({
   base: '/static/',
   build: {
     // Generate dist/.vite/manifest.json so the Rust binary can resolve
-    // content-hashed asset paths at startup via EntryAssets::from_config.
+    // content-hashed asset paths at startup via ViteConfig::page_assets.
     manifest: true,
     rollupOptions: {
       input: {

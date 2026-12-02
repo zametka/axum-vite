@@ -7,8 +7,13 @@
 
     <title>{% block title %}{% endblock %} — Axum + Vite</title>
 
-    {% for href in entry.stylesheets %}
+    {# Production: the CSS of the entries and of every chunk they import. #}
+    {% for href in page.stylesheets %}
         <link rel="stylesheet" href="{{ href }}" />
+    {% endfor %}
+    {# Production: imported JS chunks, fetched in parallel with the entry. #}
+    {% for href in page.preloads %}
+        <link rel="modulepreload" href="{{ href }}" />
     {% endfor %}
 
     {% block head %}{% endblock %}
@@ -19,9 +24,11 @@
   <body>
     {% block body %}{% endblock %}
 
-    {# JS entry point. Override this block to suppress the script on pages that don't need it. #}
+    {# JS entry points. Override this block to suppress the scripts on pages that don't need them. #}
     {% block scripts %}
-        <script type="module" src="{{ entry.script }}"></script>
+        {% for src in page.scripts %}
+            <script type="module" src="{{ src }}"></script>
+        {% endfor %}
     {% endblock %}
   </body>
 </html>

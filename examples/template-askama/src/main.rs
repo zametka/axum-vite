@@ -6,16 +6,19 @@
 //!   - **Prod**: serving embedded, content-hashed assets directly from the binary.
 //!
 //! **Production JS/CSS paths** come from `dist/.vite/manifest.json`, read via
-//! `config.entry_assets("index.html")` — no runtime file I/O, the JSON is embedded in the binary.
+//! `config.page_assets()` — no runtime file I/O, the JSON is embedded in the binary.
+//! The result lists every stylesheet (the entry's and those of the chunks it
+//! imports), the entry script, and a `modulepreload` for each imported chunk.
 //!
 //! This example also shows the **multi-entry (MPA) pattern**: the `/dashboard` page
-//! loads a separate `src/widget.tsx` chunk that is never downloaded by visitors
-//! to other pages. The secondary entry is resolved with:
+//! also loads a separate `src/widget.tsx` entry that is never downloaded by visitors
+//! to other pages. Both entries are resolved together, so the chunk they share
+//! (React) is preloaded once:
 //! ```
-//! config.entry_assets_for("index.html", "src/widget.tsx")
+//! config.page_assets_for(&[("index.html", "src/main.tsx"), ("src/widget.tsx", "src/widget.tsx")])
 //! ```
-//! In dev the manifest key is ignored and `src/widget.tsx` is served directly by Vite.
-//! In production the manifest key `"index.html"` locates the hashed chunk file.
+//! Each pair is `(manifest key, dev script)`. In dev the manifest key is ignored
+//! and the dev script is served directly by Vite.
 //!
 //! ```sh
 //! # Terminal 1 — Vite dev server
@@ -36,7 +39,7 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::{Router, extract::State, response::Html, routing::get};
-use axum_vite::{EntryAssets, ViteConfig, frameworks::Framework, router as asset_router};
+use axum_vite::{PageAssets, ViteConfig, frameworks::Framework, router as asset_router};
 use tokio::net::TcpListener;
 
 // ── App state ────────────────────────────────────────────────────────────────
@@ -45,11 +48,11 @@ use tokio::net::TcpListener;
 struct AppState {
     vite: Arc<ViteConfig>,
     /// Resolved once at startup: hashed paths in prod, source paths in dev.
-    entry: EntryAssets,
-    /// Secondary entry for the /dashboard page only.
-    /// Dev:  `/static/src/widget.tsx`
-    /// Prod: content-hashed path from the manifest (`"src/widget.tsx"` key).
-    widget_entry: EntryAssets,
+    page: PageAssets,
+    /// The main entry plus the `src/widget.tsx` entry, for /dashboard only.
+    /// Dev:  `/static/src/main.tsx`, `/static/src/widget.tsx`
+    /// Prod: content-hashed paths from the manifest, shared chunks once.
+    dashboard: PageAssets,
 }
 
 // ── Templates ────────────────────────────────────────────────────────────────
@@ -58,22 +61,21 @@ struct AppState {
 #[template(path = "home.html")]
 struct IndexPage {
     hmr_scripts: String,
-    entry: EntryAssets,
+    page: PageAssets,
 }
 
 #[derive(Template)]
 #[template(path = "about.html")]
 struct AboutPage {
     hmr_scripts: String,
-    entry: EntryAssets,
+    page: PageAssets,
 }
 
 #[derive(Template)]
 #[template(path = "dashboard.html")]
 struct DashboardPage {
     hmr_scripts: String,
-    entry: EntryAssets,
-    widget_entry: EntryAssets,
+    page: PageAssets,
 }
 
 // ── Handlers ─────────────────────────────────────────────────────────────────
@@ -82,7 +84,7 @@ async fn index(State(state): State<AppState>) -> Html<String> {
     Html(
         IndexPage {
             hmr_scripts: state.vite.hmr_scripts(),
-            entry: state.entry.clone(),
+            page: state.page.clone(),
         }
         .render()
         .unwrap(),
@@ -93,7 +95,7 @@ async fn about(State(state): State<AppState>) -> Html<String> {
     Html(
         AboutPage {
             hmr_scripts: state.vite.hmr_scripts(),
-            entry: state.entry.clone(),
+            page: state.page.clone(),
         }
         .render()
         .unwrap(),
@@ -104,8 +106,7 @@ async fn dashboard(State(state): State<AppState>) -> Html<String> {
     Html(
         DashboardPage {
             hmr_scripts: state.vite.hmr_scripts(),
-            entry: state.entry.clone(),
-            widget_entry: state.widget_entry.clone(),
+            page: state.dashboard.clone(),
         }
         .render()
         .unwrap(),
@@ -129,11 +130,15 @@ async fn main() {
     // The handle must be kept alive — dropping it kills the child process.
     let _dev_server = config.maybe_spawn_dev_server();
 
-    let entry = config.entry_assets();
-    // Secondary entry: loaded only on /dashboard. In dev, Vite serves
-    // src/widget.tsx directly. In production, the manifest key "src/widget.tsx"
-    // resolves to the content-hashed chunk produced by the separate Rollup input.
-    let widget_entry = config.entry_assets_for("src/widget.tsx", "src/widget.tsx");
+    let page = config.page_assets();
+    // Secondary entry: loaded only on /dashboard, next to the main one. In dev,
+    // Vite serves src/widget.tsx directly. In production, the manifest key
+    // "src/widget.tsx" resolves to the content-hashed chunk produced by the
+    // separate Rollup input; the chunk both entries import is listed once.
+    let dashboard_page = config.page_assets_for(&[
+        (config.manifest_key.as_str(), config.dev_script.as_str()),
+        ("src/widget.tsx", "src/widget.tsx"),
+    ]);
     let config = Arc::new(config);
 
     let static_prefix = format!("/{}", config.prefix.trim_matches('/'));
@@ -146,8 +151,8 @@ async fn main() {
         .nest(&static_prefix, asset_router((*config).clone()))
         .with_state(AppState {
             vite: config,
-            entry,
-            widget_entry,
+            page,
+            dashboard: dashboard_page,
         });
 
     let addr = "127.0.0.1:3000";
