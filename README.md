@@ -104,9 +104,29 @@ Then open <http://localhost:3000>.
 
 ```toml
 [dependencies]
-axum-vite = "0.3.4"
-include_dir = "0.7"  # required — see Important Notes
+axum-vite = "0.3.6"
 ```
+
+### Cargo features
+
+| Feature     | Default | What it does |
+|-------------|---------|--------------|
+| `dev-proxy` | yes     | Dev mode: in debug builds, proxy to the Vite dev server with HMR, inject `hmr_scripts()`, and auto-spawn Vite. Pulls in `reqwest` (plain HTTP to Vite only, no TLS backend). |
+
+If your server only ever serves the built frontend, turn it off:
+
+```toml
+[dependencies]
+axum-vite = { version = "0.3.6", default-features = false }
+```
+
+This removes `reqwest`, its `hyper` client and every TLS crate from your dependency tree.
+Without `dev-proxy` there is no dev mode: **every build, debug included, serves the
+embedded assets** exactly as a release build does. `embedded_dir!` always embeds, so the
+dist directory must exist when your crate compiles. `hmr_scripts()` returns an empty string,
+the HMR middleware passes responses through, and `maybe_spawn_dev_server()` returns `None`.
+The rest of the API is unchanged, so your code needs no `#[cfg]`; only the
+`ViteConfig::client` field (a `reqwest::Client`) is gone.
 
 ### Wire up the router
 
@@ -134,7 +154,7 @@ async fn main() {
 }
 ```
 
-`$CARGO_MANIFEST_DIR` is always set by Cargo at compile time, so no extra environment variables are required for release builds. In debug mode the `include_dir!` call inside the macro is not compiled at all — you can `cargo run` without building the frontend first.
+`$CARGO_MANIFEST_DIR` is always set by Cargo at compile time, so no extra environment variables are required for release builds. In debug mode the `include_dir!` call inside the macro is not compiled at all — you can `cargo run` without building the frontend first. (Without the `dev-proxy` feature it is compiled in every build; see [Cargo features](#cargo-features).)
 
 ## Configuration
 
@@ -387,16 +407,10 @@ lag behind framework plugin releases. If HMR stops working after a plugin
 upgrade (browser console shows "can't detect preamble"), check the plugin's
 source for the expected preamble and open an issue or PR.
 
-### `include_dir` must be a direct dependency
+### `include_dir` no longer needs to be a direct dependency
 
-The `embedded_dir!` macro expands to an `include_dir::include_dir!` call inside
-your crate. Rust proc-macros resolve against the *calling* crate's dependency
-graph, not the library's. If `include_dir` is only a transitive dependency (pulled
-in by `axum-vite` alone), the proc-macro won't be in scope and you'll get a compile
-error. Always add it explicitly:
-
-```toml
-[dependencies]
-axum-vite = "0.3.4"
-include_dir = "0.7"
-```
+Up to 0.3.5, `embedded_dir!` failed to compile unless your crate depended on
+`include_dir` itself, because the paths `include_dir!` expands to resolved against
+the calling crate. Since 0.3.6 the macro brings axum-vite's re-export into scope,
+so `axum-vite` alone is enough. An existing `include_dir = "0.7"` line is harmless
+and can stay.

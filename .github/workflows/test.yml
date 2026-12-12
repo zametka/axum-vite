@@ -5,14 +5,54 @@ on: [push]
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Default features (dev proxy on), and the production-only build.
+        features: ["", "--no-default-features"]
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
       - name: Run cargo test
-        run: cargo test
+        run: cargo test -p axum-vite ${{ matrix.features }}
+
+      - name: Run cargo test (release)
+        run: cargo test -p axum-vite --release ${{ matrix.features }}
 
       - name: Run ignored/integration tests (Tags Only)
         if: startsWith(github.ref, 'refs/tags/')
-        run: cargo test -- --ignored
+        run: cargo test -p axum-vite ${{ matrix.features }} -- --ignored
+
+  dependency-tree:
+    name: No HTTP client or TLS without dev-proxy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: cargo tree --no-default-features has no reqwest, hyper client or TLS
+        run: |
+          tree=$(cargo tree -p axum-vite -e normal,features --no-default-features --target all --prefix none)
+          bad=$(printf '%s\n' "$tree" | grep -E \
+            '^(reqwest|hyper-tls|hyper-rustls|native-tls|tokio-native-tls|tokio-rustls|openssl|openssl-sys|rustls|ring|aws-lc-rs|aws-lc-sys|h2) |^hyper(-util)? feature "client' \
+            | sort -u || true)
+          if [ -n "$bad" ]; then
+            echo "::error::found with --no-default-features:"
+            printf '%s\n' "$bad"
+            exit 1
+          fi
+          echo "ok: none of reqwest, a hyper client or a TLS crate"
+
+      - name: cargo tree (default features) has no TLS
+        run: |
+          bad=$(cargo tree -p axum-vite -e normal --target all --prefix none \
+            | grep -E '^(hyper-tls|hyper-rustls|native-tls|tokio-native-tls|tokio-rustls|openssl|openssl-sys|rustls|ring|aws-lc-rs|aws-lc-sys) ' \
+            | sort -u || true)
+          if [ -n "$bad" ]; then
+            echo "::error::found with default features:"
+            printf '%s\n' "$bad"
+            exit 1
+          fi
+          echo "ok: the dev proxy has no TLS backend"

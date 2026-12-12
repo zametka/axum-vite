@@ -18,5 +18,16 @@ jobs:
         with:
           components: clippy
           
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets --all-features
+      - name: Run clippy (workspace, all features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      # `-p axum-vite` alone: the examples enable the default features, which
+      # would turn `dev-proxy` back on through feature unification.
+      - name: Run clippy (no default features)
+        run: cargo clippy -p axum-vite --all-targets --no-default-features -- -D warnings
+
+      - name: Run clippy (no default features, release)
+        run: cargo clippy -p axum-vite --all-targets --no-default-features --release -- -D warnings
+
+      - name: Run clippy (default features, release)
+        run: cargo clippy -p axum-vite --all-targets --release -- -D warnings

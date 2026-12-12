@@ -1,6 +1,6 @@
 [package]
 name = "axum-vite"
-version = "0.3.5"
+version = "0.3.6"
 edition = "2024"
 description = "Seamless Axum and Vite integration: proxies to Vite in development and embeds the frontend directly into the Rust binary for production."
 repository = "https://github.com/zametka/axum-vite"
@@ -23,13 +23,26 @@ members = [
     "examples/basic-spa", "examples/template-askama", "examples/template-sailfish"
 ]
 
+[features]
+default = ["dev-proxy"]
+# Proxy to the Vite dev server, with HMR, in debug builds. Pulls in reqwest
+# (plain HTTP, no TLS backend). Without it every build serves the embedded
+# assets, as a release build does.
+dev-proxy = ["dep:reqwest"]
+
 [dependencies]
 axum = "0.8"
-reqwest = "0.12"
+# The dev proxy only ever speaks plain http:// to Vite, so no TLS backend.
+# `system-proxy` keeps reqwest's default macOS/Windows proxy lookup as before.
+reqwest = { version = "0.12.16", default-features = false, features = ["system-proxy"], optional = true }
 mime_guess = "2"
 include_dir = "0.7"
 log = "0.4"
 serde_json = "1"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
