@@ -3,7 +3,7 @@
 All notable changes to this crate are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
-## 0.3.6 — unreleased
+## 0.3.6 — 2026-12-12
 
 A production-only server can now build without an HTTP client or TLS stack.
 Nothing changes for existing users: the new feature is on by default.
